@@ -3652,128 +3652,138 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.optimize import milp, LinearConstraint, Bounds
 # from time import time
+from scipy.optimize import milp, LinearConstraint, Bounds
+
 
 def competitive_assignment_sparse(w, sta_inds, cost, min_val=0.02, restrict=None, force_n_sources=None, verbose=False):
     if verbose:
-        start_time = time()
+        start_time = time.time()
 
     n_phases = len(w)
     n_srcs, n_arvs = w[0].shape
-    unique_stations = np.unique(sta_inds)
-    n_unique_stations = len(unique_stations)
+    sta_inds = np.asarray(sta_inds, dtype=np.int64)
 
-    # 1. Sparse Candidate Harvesting (Drop weak couplings early)
-    # Collect tuples: (phase_idx, src_idx, arv_idx, weight)
+    # 1. Harvest only valid candidate edges (w >= min_val)
     cand_p, cand_s, cand_a, cand_w = [], [], [], []
     for p in range(n_phases):
         s_idx, a_idx = np.where(w[p] >= min_val)
-        cand_p.extend([p] * len(s_idx))
-        cand_s.extend(s_idx)
-        cand_a.extend(a_idx)
-        cand_w.extend(w[p][s_idx, a_idx])
+        if len(s_idx) > 0:
+            cand_p.append(np.full(len(s_idx), p, dtype=np.int64))
+            cand_s.append(s_idx.astype(np.int64))
+            cand_a.append(a_idx.astype(np.int64))
+            cand_w.append(w[p][s_idx, a_idx].astype(np.float64))
 
+    if len(cand_w) == 0:
+        return [], np.array([], dtype=np.int64)
+
+    cand_p = np.concatenate(cand_p)
+    cand_s = np.concatenate(cand_s)
+    cand_a = np.concatenate(cand_a)
+    cand_w = np.concatenate(cand_w)
     n_cand = len(cand_w)
-    if n_cand == 0:
-        return [], np.array([])
 
-    cand_p = np.array(cand_p)
-    cand_s = np.array(cand_s)
-    cand_a = np.array(cand_a)
-    cand_w = np.array(cand_w)
-
-    # Variables: x = [edge_variables (n_cand), source_activations (n_srcs)]
+    # Variables: [edge_vars (0 .. n_cand-1), source_active_vars (n_cand .. n_cand+n_srcs-1)]
     n_vars = n_cand + n_srcs
-
-    # Objective: Minimize (-1 * weights * edges + cost * sources)
-    c = np.zeros(n_vars)
+    c = np.empty(n_vars, dtype=np.float64)
     c[:n_cand] = -cand_w
-    c[n_cand:] = cost
+    c[n_cand:] = float(cost)
 
     rows, cols, data = [], [], []
-    b_upper, b_lower = [], []
+    b_upper = []
     row_idx = 0
 
-    # Constraint 1: Each arrival assigned to <= 1 candidate edge
-    for a in range(n_arvs):
-        edge_indices = np.where(cand_a == a)[0]
-        if len(edge_indices) > 0:
-            rows.extend([row_idx] * len(edge_indices))
-            cols.extend(edge_indices)
-            data.extend([1.0] * len(edge_indices))
+    # Constraint 1: Each arrival assigned to <= 1 (source, phase) edge
+    order_a = np.argsort(cand_a, kind="mergesort")
+    a_sorted = cand_a[order_a]
+    splits_a = np.flatnonzero(np.diff(a_sorted)) + 1
+    for grp in np.split(order_a, splits_a):
+        if len(grp) > 1:
+            rows.append(np.full(len(grp), row_idx, dtype=np.int64))
+            cols.append(grp)
+            data.append(np.ones(len(grp), dtype=np.float64))
             b_upper.append(1.0)
-            b_lower.append(-np.inf)
             row_idx += 1
 
-    # Constraint 2: Each station has <= 1 phase per active source
-    for st in unique_stations:
-        arvs_at_st = np.where(sta_inds == st)[0]
-        for s in range(n_srcs):
-            for p in range(n_phases):
-                edge_indices = np.where((cand_s == s) & (cand_p == p) & np.isin(cand_a, arvs_at_st))[0]
-                if len(edge_indices) > 0:
-                    rows.extend([row_idx] * len(edge_indices))
-                    cols.extend(edge_indices)
-                    data.extend([1.0] * len(edge_indices))
-                    b_upper.append(1.0)
-                    b_lower.append(-np.inf)
-                    row_idx += 1
-
-    # Constraint 3: Source activation trigger (sum(edges_for_source_s) - M * y_s <= 0)
-    activation_term = -n_phases * n_unique_stations
-    for s in range(n_srcs):
-        edge_indices = np.where(cand_s == s)[0]
-        if len(edge_indices) > 0:
-            rows.extend([row_idx] * (len(edge_indices) + 1))
-            cols.extend(edge_indices)
-            data.extend([1.0] * len(edge_indices))
-            
-            # Activation variable
-            cols.append(n_cand + s)
-            data.append(activation_term)
-
-            b_upper.append(0.0)
-            b_lower.append(-np.inf)
-            row_idx += 1
-
-    # Optional Constraints: Restrictions
-    if restrict is not None:
-        for pair in restrict:
-            rows.extend([row_idx, row_idx])
-            cols.extend([n_cand + pair[0], n_cand + pair[1]])
-            data.extend([1.0, 1.0])
+    # Constraint 2: Each (station, source, phase) has <= 1 assigned pick
+    cand_st = sta_inds[cand_a]
+    # Composite key for (station, source, phase)
+    max_st = int(cand_st.max()) + 1
+    ssp_key = (cand_st * n_srcs + cand_s) * n_phases + cand_p
+    order_ssp = np.argsort(ssp_key, kind="mergesort")
+    ssp_sorted = ssp_key[order_ssp]
+    splits_ssp = np.flatnonzero(np.diff(ssp_sorted)) + 1
+    for grp in np.split(order_ssp, splits_ssp):
+        if len(grp) > 1:
+            rows.append(np.full(len(grp), row_idx, dtype=np.int64))
+            cols.append(grp)
+            data.append(np.ones(len(grp), dtype=np.float64))
             b_upper.append(1.0)
-            b_lower.append(-np.inf)
             row_idx += 1
 
-    # Build Sparse Matrix A
-    A_sparse = sp.coo_matrix((data, (rows, cols)), shape=(row_idx, n_vars)).tocsc()
-    constraints = LinearConstraint(A_sparse, b_lower, b_upper)
-    integrality = np.ones(n_vars)  # All variables integer (0-1)
-    bounds = Bounds(0, 1)
+    # Constraint 3: Source activation trigger: sum_{e in s} x_e - |E_s| * y_s <= 0
+    order_s = np.argsort(cand_s, kind="mergesort")
+    s_sorted = cand_s[order_s]
+    splits_s = np.flatnonzero(np.diff(s_sorted)) + 1
+    for grp in np.split(order_s, splits_s):
+        s_id = int(cand_s[grp[0]])
+        k_edges = len(grp)
+        rows.append(np.full(k_edges + 1, row_idx, dtype=np.int64))
+        cols.append(np.append(grp, n_cand + s_id))
+        data.append(np.append(np.ones(k_edges, dtype=np.float64), -float(k_edges)))
+        b_upper.append(0.0)
+        row_idx += 1
 
-    # Solve MILP via HiGHS solver
-    res = milp(c=c, integrality=integrality, constraints=constraints, bounds=bounds)
+    # Optional Constraint 1: Mutual exclusion pairs (y_i + y_j <= 1)
+    if restrict is not None and len(restrict) > 0:
+        restrict_arr = np.asarray(restrict, dtype=np.int64)
+        n_res = len(restrict_arr)
+        r_rows = np.repeat(np.arange(row_idx, row_idx + n_res, dtype=np.int64), 2)
+        r_cols = (n_cand + restrict_arr).reshape(-1)
+        rows.append(r_rows)
+        cols.append(r_cols)
+        data.append(np.ones(2 * n_res, dtype=np.float64))
+        b_upper.extend([1.0] * n_res)
+        row_idx += n_res
 
-    assert res.success, f"MILP Optimization failed: {res.status}"
+    b_lower = np.full(row_idx, -np.inf, dtype=np.float64)
+
+    # Optional Constraint 2: Exact active source count (sum y_s == force_n_sources)
+    if force_n_sources is not None:
+        rows.append(np.full(n_srcs, row_idx, dtype=np.int64))
+        cols.append(np.arange(n_cand, n_cand + n_srcs, dtype=np.int64))
+        data.append(np.ones(n_srcs, dtype=np.float64))
+        b_upper.append(float(force_n_sources))
+        b_lower = np.append(b_lower, float(force_n_sources))
+        row_idx += 1
+
+    A_sparse = sp.csc_matrix(
+        (np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(row_idx, n_vars),
+    )
+    constraints = LinearConstraint(A_sparse, b_lower, np.asarray(b_upper, dtype=np.float64))
+    res = milp(
+        c=c,
+        integrality=np.ones(n_vars, dtype=np.float64),
+        constraints=constraints,
+        bounds=Bounds(0.0, 1.0),
+    )
+    assert res.success, f"MILP Optimization failed: {res.status} ({res.message})"
+
     solution = np.round(res.x)
-
-    # Parse Active Sources & Assignments
-    active_sources = np.where(solution[n_cand:] > 0)[0]
-    active_edge_indices = np.where(solution[:n_cand] > 0)[0]
+    active_sources = np.where(solution[n_cand:] > 0.5)[0]
+    active_edges = np.where(solution[:n_cand] > 0.5)[0]
 
     assignments = []
     for s in active_sources:
-        src_assignments = []
-        for p in range(n_phases):
-            p_edges = active_edge_indices[
-                (cand_s[active_edge_indices] == s) & (cand_p[active_edge_indices] == p)
-            ]
-            src_assignments.append(cand_a[p_edges])
+        s_edges = active_edges[cand_s[active_edges] == s]
+        src_assignments = [
+            cand_a[s_edges[cand_p[s_edges] == p]]
+            for p in range(n_phases)
+        ]
         assignments.append(src_assignments)
 
     if verbose:
-        print(f"Competitive assignment finished in {time() - start_time:.2f}s")
-        print(f"Inferred {len(active_sources)} active sources.")
+        print(f"Competitive assignment finished in {time.time() - start_time:.3f}s | active={len(active_sources)}")
 
     return assignments, active_sources
 
