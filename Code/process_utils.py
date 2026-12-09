@@ -3954,6 +3954,34 @@ def competitive_assignment_split(w, sta_inds, cost, min_val = 0.02, restrict = N
 
 	return assignments, sources_active
 
+
+def competitive_assignment_split_fast(w, min_val=0.02):
+    """
+    Exact closed-form replacement for competitive_assignment_split when b2=inf and cost=0:
+    each arrival independently goes to the cluster (0 or 1) with maximum weight across phases.
+    Returns (assignments, sources_active) matching the exact return format of competitive_assignment_split.
+    """
+    n_phases = len(w)
+    n_clusters, n_arvs = w[0].shape  # n_clusters == 2
+
+    # Stack [n_phases, n_clusters, n_arvs] -> best (phase, cluster) per arrival
+    w_stack = np.stack(w, axis=0)  # [P, C, A]
+    flat_scores = w_stack.reshape(n_phases * n_clusters, n_arvs)
+    best_flat = np.argmax(flat_scores, axis=0)
+    best_val = flat_scores[best_flat, np.arange(n_arvs)]
+
+    valid = best_val >= min_val
+    best_p = best_flat // n_clusters
+    best_c = best_flat % n_clusters
+
+    sources_active = np.array([c for c in range(n_clusters) if np.any(valid & (best_c == c))], dtype=np.int64)
+    assignments = [
+        [np.where(valid & (best_c == c) & (best_p == p))[0] for p in range(n_phases)]
+        for c in sources_active
+    ]
+    return assignments, sources_active
+	
+
 def differential_evolution_location(trv, locs_use, arv_p, ind_p, arv_s, ind_s, lat_range, lon_range, depth_range, sig_t = 1.5, weight = [1.0,1.0], popsize = 75, maxiter = 1000, device = 'cpu', surface_profile = None, disp = True, vectorized = True):
 
 	if (len(arv_p) + len(arv_s)) == 0:
