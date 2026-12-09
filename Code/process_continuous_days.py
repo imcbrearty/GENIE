@@ -46,7 +46,7 @@ from torch_geometric.utils import (
 
 # Custom domain modules
 from graph_utils import *
-from module2 import *
+from module import *
 from process_utils import *
 from utils import *
 
