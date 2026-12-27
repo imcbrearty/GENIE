@@ -48,14 +48,16 @@ import gc
 
 # If reg_base stays way too dominant past step 1,000–2,500: Dropping background_weight back toward 0.5–1.0 (or empty_batch_weight back to 0.25) is a cleaner lever than shrinking weights[0], since it specifically tames the background penalty without weakening the sparse positive peaks.
 
-
-
 def get_gpu_trv(cache_path: str):
     return trv_gpu_cache.get(
         cache_path,
         lambda p: DifferentiableTauPModel(p).to(device).eval(),
     )
 
+def boundary_weight(t, win_dur, src_t_kernel, min_w=0.2, width_mult=1.5):
+    dist = torch.minimum(t, win_dur - t).clamp(min=0.0)
+    ramp = torch.tanh(dist / (width_mult * src_t_kernel))
+    return min_w + (1.0 - min_w) * ramp
 
 def lr_lambda(step: int) -> float:
     if step < decay_start:
@@ -65,7 +67,6 @@ def lr_lambda(step: int) -> float:
     progress = (step - decay_start) / float(decay_steps)
     cosine = 0.5 * (1.0 + np.cos(np.pi * progress))
     return (min_lr / base_lr) + (1.0 - min_lr / base_lr) * cosine
-
 
 def get_step_ramp(current_step: int, start_step: int, ramp_steps: int) -> float:
     """
@@ -211,10 +212,10 @@ def run_validation(
                     _earth_e_t = torch.tensor([_earth_e], dtype=torch.float32, device=device)
 
                     def sample_ftrns1_diff(x, _rb=_rb_cuda, _mn=_mn_cuda, _a=_earth_a_t, _e=_earth_e_t):
-                        return (_rb @ (lla2ecef_diff(x, e=_e, a=_a, device=device) - _mn).T).T
+                        return (_rb @ (lla2ecef_diff(x, e=_e, a=_a) - _mn).T).T
 
                     def sample_ftrns2_diff(x, _rb=_rb_cuda, _mn=_mn_cuda, _a=_earth_a_t, _e=_earth_e_t):
-                        return ecef2lla_diff((_rb.T @ x.T).T + _mn, e=_e, a=_a, device=device)
+                        return ecef2lla_diff((_rb.T @ x.T).T + _mn, e=_e, a=_a)
 
                     eval_model.ftrns1_diff = sample_ftrns1_diff
                     eval_model.ftrns2_diff = sample_ftrns2_diff
@@ -660,15 +661,15 @@ if __name__ == '__main__':
         earth_e = 0.0
         ftrns1 = lambda x: (rbest @ (lla2ecef(x, e=0.0, a=earth_radius) - mn).T).T
         ftrns2 = lambda x: ecef2lla((rbest.T @ x.T).T + mn, e=0.0, a=earth_radius)
-        ftrns1_diff = lambda x: (rbest_cuda @ (lla2ecef_diff(x, e=0.0, a=earth_radius, device=device) - mn_cuda).T).T
-        ftrns2_diff = lambda x: ecef2lla_diff((rbest_cuda.T @ x.T).T + mn_cuda, e=0.0, a=earth_radius, device=device)
+        ftrns1_diff = lambda x: (rbest_cuda @ (lla2ecef_diff(x, e=0.0, a=earth_radius) - mn_cuda).T).T
+        ftrns2_diff = lambda x: ecef2lla_diff((rbest_cuda.T @ x.T).T + mn_cuda, e=0.0, a=earth_radius)
     else:
         earth_radius = 6378137.0
         earth_e = 8.18191908426215e-2
         ftrns1 = lambda x: (rbest @ (lla2ecef(x) - mn).T).T
         ftrns2 = lambda x: ecef2lla((rbest.T @ x.T).T + mn)
-        ftrns1_diff = lambda x: (rbest_cuda @ (lla2ecef_diff(x, device=device) - mn_cuda).T).T
-        ftrns2_diff = lambda x: ecef2lla_diff((rbest_cuda.T @ x.T).T + mn_cuda, device=device)
+        ftrns1_diff = lambda x: (rbest_cuda @ (lla2ecef_diff(x) - mn_cuda).T).T
+        ftrns2_diff = lambda x: ecef2lla_diff((rbest_cuda.T @ x.T).T + mn_cuda)
 
 
     n_epochs = 25000
@@ -1117,10 +1118,10 @@ if __name__ == '__main__':
                     )
 
             def sample_ftrns1_diff(x, _rb=_rb_cuda, _mn=_mn_cuda, _a=_earth_a_t, _e=_earth_e_t):
-                return (_rb @ (lla2ecef_diff(x, e=_e, a=_a, device=device) - _mn).T).T
+                return (_rb @ (lla2ecef_diff(x, e=_e, a=_a) - _mn).T).T
 
             def sample_ftrns2_diff(x, _rb=_rb_cuda, _mn=_mn_cuda, _a=_earth_a_t, _e=_earth_e_t):
-                return ecef2lla_diff((_rb.T @ x.T).T + _mn, e=_e, a=_a, device=device)
+                return ecef2lla_diff((_rb.T @ x.T).T + _mn, e=_e, a=_a)
 
             mz.ftrns1_diff = sample_ftrns1_diff
             mz.ftrns2_diff = sample_ftrns2_diff
@@ -2210,12 +2211,12 @@ if __name__ == '__main__':
                 torch.cuda.synchronize()
                 t_bwd += time.perf_counter() - _t0
 
-            if i < n_restart_step + 5 or not torch.isfinite(loss):
-                check_attn_health(
-                    mz.Arrivals,
-                    out if isinstance(out, (tuple, list)) else (out,),
-                    step=i,
-                )
+            # if i < n_restart_step + 5 or not torch.isfinite(loss):
+            #     check_attn_health(
+            #         mz.Arrivals,
+            #         out if isinstance(out, (tuple, list)) else (out,),
+            #         step=i,
+            #     )
 
             # 1) Right BEFORE the block (catches forward-pass / earlier-loss VRAM)
             if i < n_restart_step + 5:

@@ -4,6 +4,8 @@ from __future__ import annotations
 from imports import *
 from updated_utils import *
 from updated_graph_utils import *
+from updated_module import DifferentiableTauPModel
+from updated_module import LatLonSurfaceGrid
 
 
 _UNSET = object()
@@ -1635,6 +1637,852 @@ def synthesize_domain_catalog_backup(
                 P_day[iflip, 4] = np.mod(P_day[iflip, 4] + 1.0, 2.0)
 
     return P_day, origins_day, assocs_day, true_ph_day
+
+
+def _sample_uniform_box(
+    count,
+    lat_range,
+    lon_range,
+    depth_range,
+    win_dur,
+    depth_floor_fn=None,
+    equal_volume=True,
+    a=WGS84_A,
+    e=WGS84_E,
+):
+    """
+    Uniform (lat, lon, depth, t) sampling with antimeridian wrap and optional depth_floor_fn.
+    - equal_volume=True: r^3-weighted depth (constant density per km^3; matches grid health CDF).
+    - equal_volume=False: uniform depth per meter (equal area per depth slice).
+    Uses WGS84 authalic `u_to_geodetic_lat` when e matches WGS84_E; spherical arcsin otherwise.
+    """
+    count = int(count)
+    if count <= 0:
+        return np.empty(0), np.empty(0), np.empty(0), np.empty(0)
+
+    lat_lo, lat_hi = float(min(lat_range)), float(max(lat_range))
+    sin_min = np.sin(np.radians(lat_lo))
+    sin_max = np.sin(np.radians(lat_hi))
+    lon0 = float(lon_range[0])
+    dlon = float(dlon_diff(lon_range))
+    d_lo, d_hi = float(min(depth_range)), float(max(depth_range))
+    a = float(a)
+    e = float(e)
+    use_wgs84_lat = (e > 0.0) and (abs(e - WGS84_E) < 1e-6)
+
+    def _draw_lat_lon(n):
+        if lat_hi <= lat_lo:
+            lats = np.full(n, lat_hi, dtype=np.float64)
+        else:
+            u_lat = np.random.uniform(0.0, 1.0, size=n)
+            if use_wgs84_lat:
+                lats = u_to_geodetic_lat(u_lat, (lat_lo, lat_hi))
+            else:
+                lats = np.degrees(np.arcsin(np.clip(sin_min + u_lat * (sin_max - sin_min), -1.0, 1.0)))
+        lons = ((lon0 + np.random.uniform(0.0, dlon, size=n)) + 180.0) % 360.0 - 180.0
+        return lats, lons
+
+    def _draw_depth(n):
+        if d_hi <= d_lo:
+            return np.full(n, d_hi, dtype=np.float64)
+        if not equal_volume:
+            return np.random.uniform(d_lo, d_hi, size=n)
+        r_lo = max(a + d_lo, 0.0)
+        r_hi = max(a + d_hi, 0.0)
+        if r_hi <= r_lo:
+            return np.random.uniform(d_lo, d_hi, size=n)
+        u_r = np.random.uniform(0.0, 1.0, size=n)
+        dr = r_hi - r_lo
+        r3_span = dr * (r_hi * r_hi + r_hi * r_lo + r_lo * r_lo)
+        r = np.cbrt(r_lo ** 3 + u_r * r3_span)
+        return np.clip(r - a, d_lo, d_hi)
+
+    times = np.random.uniform(0.0, win_dur, size=count)
+
+    if depth_floor_fn is None:
+        lats, lons = _draw_lat_lon(count)
+        deps = _draw_depth(count)
+        return lats, lons, deps, times
+
+    if d_hi <= d_lo:
+        lats, lons = _draw_lat_lon(count)
+        z_floor = eval_depth_floor_m(np.column_stack((lats, lons)), depth_floor_fn)
+        if np.any(d_hi < z_floor):
+            raise ValueError(
+                f"Flat depth_range=[{d_lo}, {d_hi}] lies below depth_floor_fn "
+                f"(shallowest floor={float(z_floor.max()):.1f} m)."
+            )
+        return lats, lons, np.full(count, d_hi, dtype=np.float64), times
+
+    lats_kept, lons_kept, deps_kept = [], [], []
+    n_kept, total_tried, total_kept = 0, 0, 0
+    for it in range(64):
+        need = count - n_kept
+        if need <= 0:
+            break
+        acc_est = (total_kept / float(total_tried)) if total_kept > 0 else max(0.25 * (0.5 ** it), 1e-3)
+        batch = int(np.clip(np.ceil(need / max(acc_est, 1e-4) * 1.25), 512, 200_000))
+
+        c_lat, c_lon = _draw_lat_lon(batch)
+        c_dep = _draw_depth(batch)
+        z_floor = eval_depth_floor_m(np.column_stack((c_lat, c_lon)), depth_floor_fn)
+
+        keep = c_dep >= z_floor
+        n_acc = int(np.sum(keep))
+        total_tried += batch
+        total_kept += n_acc
+        if n_acc > 0:
+            idx_k = np.flatnonzero(keep)[:need]
+            lats_kept.append(c_lat[idx_k])
+            lons_kept.append(c_lon[idx_k])
+            deps_kept.append(c_dep[idx_k])
+            n_kept += len(idx_k)
+        elif it >= 4 and total_kept == 0:
+            break
+
+    if n_kept < count:
+        raise RuntimeError(
+            f"depth_floor_fn rejection sampling accepted only {n_kept}/{count} points "
+            f"({total_kept}/{total_tried} total) over depth_range=[{d_lo}, {d_hi}]."
+        )
+    return np.concatenate(lats_kept), np.concatenate(lons_kept), np.concatenate(deps_kept), times
+
+
+def _default_t_weight(t_arr, win_dur, src_t_kernel, floor=0.10):
+    pad = max(1e-6, 1.5 * float(src_t_kernel))
+    w = np.clip(np.minimum(t_arr, win_dur - t_arr) / pad, 0.0, 1.0)
+    return floor + (1.0 - floor) * (0.5 * (1.0 - np.cos(np.pi * w)))
+
+
+def _sample_weighted_times(n, win_dur, src_t_kernel, t_weight_fn=None, max_iters=64):
+    n = int(n)
+    if n <= 0:
+        return np.empty(0, dtype=np.float64)
+    win_dur = float(win_dur)
+    if win_dur <= 0.0:
+        return np.zeros(n, dtype=np.float64)
+
+    wfn = t_weight_fn or _default_t_weight
+    out = np.empty(n, dtype=np.float64)
+    filled = 0
+    for _ in range(int(max_iters)):
+        if filled >= n:
+            break
+        need = n - filled
+        cand = np.random.uniform(0.0, win_dur, size=max(16, need * 2))
+        w = np.asarray(wfn(cand, win_dur, src_t_kernel), dtype=np.float64)
+        w = np.where(np.isfinite(w), np.clip(w, 0.0, 1.0), 0.0)
+        keep = cand[np.random.rand(len(cand)) < w]
+        take = min(len(keep), need)
+        if take > 0:
+            out[filled : filled + take] = keep[:take]
+            filled += take
+    if filled < n:
+        out[filled:] = np.random.uniform(0.0, win_dur, size=n - filled)
+    return out
+
+
+def sample_random_queries(
+    lp_srcs,
+    n_src_query,
+    n_frac_focused=0.25,
+    n_frac_random_focused=0.05,
+    src_x_kernel_m=5000.0,
+    src_depth_kernel_m=5000.0,
+    src_t_kernel=1.0,
+    lat_range=(-90.0, 90.0),
+    lon_range=(-180.0, 180.0),
+    depth_range=(-700000.0, 0.0),
+    win_dur=370.0,
+    is_global_lon=None,
+    depth_floor_fn=None,
+    equal_volume=True,
+    a=WGS84_A,
+    e=WGS84_E,
+    # --- Optional balanced 5-bucket controls (bucket_ratios=None keeps legacy behavior) ---
+    bucket_ratios=None,
+    locs_lla=None,
+    sta_mass=None,
+    spike_times=None,
+    P_win=None,
+    ev_pick_counts=None,
+    is_real_data=False,
+    depth_boost=None,
+    src_kernel_warped_m=None,
+    use_spherical=None,
+    shallow_depth_m=35e3,
+    max_per_ev=12,
+    t_weight_fn=None,
+    # Add to signature:
+    lat_range_ext=None,
+    lon_range_ext=None,
+    ext_bg_frac=0.0,  # fraction of _sample_bg drawn from the exterior ring (e.g. 0.25-0.35)
+):
+    n_src_query = int(n_src_query)
+    if n_src_query <= 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    a_f, _, e_f, use_sph = _earth_params(a=a, e=e, use_spherical=use_spherical)
+    lp_arr = np.asarray(lp_srcs, dtype=np.float64)
+    lp_arr = np.empty((0, 4), dtype=np.float64) if lp_arr.size == 0 else lp_arr[:, :4]
+
+    # --- Legacy 3-bucket path (unchanged behavior for existing callers) ---
+    if bucket_ratios is None:
+        if n_frac_focused < 0.0 or n_frac_random_focused < 0.0 or (n_frac_focused + n_frac_random_focused) > 1.0:
+            raise ValueError(
+                f"Invalid focused fractions: n_frac_focused={n_frac_focused}, "
+                f"n_frac_random_focused={n_frac_random_focused} (must be >= 0 and sum <= 1)."
+            )
+        if len(lp_arr) == 0 and n_frac_focused > 0.0:
+            n_frac_random_focused += n_frac_focused
+            n_frac_focused = 0.0
+
+        n_focused_true = int(n_frac_focused * n_src_query)
+        n_focused_rand = int(n_frac_random_focused * n_src_query)
+        n_bg = n_src_query - n_focused_true - n_focused_rand
+        x_parts, t_parts = [], []
+
+        if n_bg > 0:
+            bg_lat, bg_lon, bg_dep, bg_t = _sample_uniform_box(
+                n_bg, lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            x_parts.append(np.column_stack((bg_lat, bg_lon, bg_dep)))
+            t_parts.append(bg_t)
+
+        if n_focused_true > 0 and len(lp_arr) > 0:
+            ind_sources = np.random.choice(len(lp_arr), size=n_focused_true)
+            new_lat, new_lon, new_depth, new_t = perturb_wgs84(
+                base_lat_deg=lp_arr[ind_sources, 0], base_lon_deg=lp_arr[ind_sources, 1],
+                base_depth_m=lp_arr[ind_sources, 2], base_t_s=lp_arr[ind_sources, 3],
+                src_x_kernel_m=src_x_kernel_m, src_depth_kernel_m=src_depth_kernel_m, src_t_kernel=src_t_kernel,
+                lat_range=lat_range, lon_range=lon_range, depth_range=depth_range, win_dur=win_dur,
+                is_global_lon=is_global_lon, depth_floor_fn=depth_floor_fn, a=a_f, e=e_f,
+            )
+            x_parts.append(np.column_stack((new_lat, new_lon, new_depth)))
+            t_parts.append(new_t)
+
+        if n_focused_rand > 0:
+            rl, rlo, rd, rt = _sample_uniform_box(
+                n_focused_rand, lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            nl, nlo, nd, nt = perturb_wgs84(
+                base_lat_deg=rl, base_lon_deg=rlo, base_depth_m=rd, base_t_s=rt,
+                src_x_kernel_m=src_x_kernel_m, src_depth_kernel_m=src_depth_kernel_m, src_t_kernel=src_t_kernel,
+                lat_range=lat_range, lon_range=lon_range, depth_range=depth_range, win_dur=win_dur,
+                is_global_lon=is_global_lon, depth_floor_fn=depth_floor_fn, a=a_f, e=e_f,
+            )
+            x_parts.append(np.column_stack((nl, nlo, nd)))
+            t_parts.append(nt)
+
+        x_src_query = np.vstack(x_parts)
+        tq_sample = np.concatenate(t_parts)
+        perm = np.random.permutation(n_src_query)
+        return x_src_query[perm], tq_sample[perm]
+
+    # --- Balanced 5-bucket WGS84 path ---
+    sx = max(float(src_x_kernel_m), 1e-3)
+    sz = max(float(src_depth_kernel_m), 1e-3)
+    st = max(float(src_t_kernel), 1e-3)
+    d_boost = float(depth_boost) if depth_boost is not None else float(sx / sz)
+    kw = float(src_kernel_warped_m) if src_kernel_warped_m is not None else sx
+
+    lat_lo, lat_hi = float(min(lat_range)), float(max(lat_range))
+    dlon_span = float(dlon_diff(lon_range))
+    wrap_glob = (dlon_span >= 360.0 - 1e-9) if is_global_lon is None else bool(is_global_lon)
+    has_h_edge = (lat_lo > -89.9) or (lat_hi < 89.9) or (not wrap_glob)
+
+    ext_lat = lat_range if lat_range_ext is None else lat_range_ext
+    ext_lon = lon_range if lon_range_ext is None else lon_range_ext
+    ext_lat_lo, ext_lat_hi = float(min(ext_lat)), float(max(ext_lat))
+    ext_lon0 = float(ext_lon[0])
+    ext_dlon = float(dlon_diff(ext_lon))
+    ext_lon1 = ext_lon0 + ext_dlon
+    wrap_glob_ext = ext_dlon >= 360.0 - 1e-9
+
+    s_pad = max(0.0, lat_lo - ext_lat_lo)
+    n_pad = max(0.0, ext_lat_hi - lat_hi)
+
+    def _pos_lon_pad(delta):
+        p = delta % 360.0
+        return 0.0 if (p < 1e-6 or p > 360.0 - 1e-6) else p
+
+    lon1 = float(lon_range[0]) + dlon_span
+    w_pad = _pos_lon_pad(float(lon_range[0]) - ext_lon0) if (not wrap_glob_ext and ext_dlon > dlon_span + 1e-6) else 0.0
+    e_pad = _pos_lon_pad(ext_lon1 - lon1) if (not wrap_glob_ext and ext_dlon > dlon_span + 1e-6) else 0.0
+    has_ext = (
+        (s_pad > 1e-6) or (n_pad > 1e-6) or (w_pad > 1e-6) or (e_pad > 1e-6)
+        or (wrap_glob_ext and not wrap_glob)
+    )
+
+    locs_arr = np.empty((0, 3), dtype=np.float64) if locs_lla is None else np.asarray(locs_lla, dtype=np.float64)
+    n_sta = len(locs_arr)
+    if sta_mass is not None and len(sta_mass) == n_sta and n_sta > 0:
+        sp = np.asarray(sta_mass, dtype=np.float64) ** 0.75
+        sta_p = sp / sp.sum()
+    elif n_sta > 0:
+        sta_p = np.full(n_sta, 1.0 / n_sta, dtype=np.float64)
+    else:
+        sta_p = np.empty(0, dtype=np.float64)
+
+    # All events (including guard band) for hard-neg rejection; interior events only for positive anchors
+    ev_all_w4 = _to_warped_4d_norm(lp_arr, kw, st, d_boost, use_spherical=use_sph)
+    if len(lp_arr) > 0:
+        in_int = (
+            (lp_arr[:, 3] >= 0.0)
+            & (lp_arr[:, 3] <= win_dur)
+            & (_signed_box_margin_m(lp_arr[:, 0], lp_arr[:, 1], lat_range, lon_range, a=a_f, e=e_f, use_spherical=use_sph) >= 0.0)
+        )
+        ev_int = lp_arr[in_int]
+        ev_int_w4 = ev_all_w4[in_int]
+        ev_int_ecef = lla2ecef(ev_int[:, :3], a=a_f, e=e_f) if len(ev_int) > 0 else np.empty((0, 3), dtype=np.float64)
+        ev_pc = np.asarray(ev_pick_counts)[in_int] if (ev_pick_counts is not None and len(ev_pick_counts) == len(lp_arr)) else None
+    else:
+        ev_int = np.empty((0, 4), dtype=np.float64)
+        ev_int_w4 = np.empty((0, 4), dtype=np.float64)
+        ev_int_ecef = np.empty((0, 3), dtype=np.float64)
+        ev_pc = None
+
+    n_ev = len(ev_int)
+    ev_w = np.ones(n_ev, dtype=np.float64)
+    if n_ev > 0:
+        ev_w[(-ev_int[:, 2]) <= shallow_depth_m] *= 1.5
+        if ev_pc is not None and len(ev_pc) == n_ev:
+            med_pc = max(1.0, float(np.median(ev_pc)))
+            ev_w[ev_pc <= med_pc] *= 1.25
+
+    def _d4_min_to_all(cand_lla, cand_t):
+        if len(cand_lla) == 0 or len(ev_all_w4) == 0:
+            return np.full(len(cand_lla), np.inf, dtype=np.float64)
+        cw4 = _to_warped_4d_norm(np.column_stack((cand_lla, cand_t)), kw, st, d_boost, use_spherical=use_sph)
+        dmin = np.full(len(cw4), np.inf, dtype=np.float64)
+        chunk = max(1, 200_000 // max(len(ev_all_w4), 1))
+        for c0 in range(0, len(cw4), chunk):
+            c1 = min(c0 + chunk, len(cw4))
+            d2 = ((cw4[c0:c1, None, :] - ev_all_w4[None, :, :]) ** 2).sum(axis=2)
+            dmin[c0:c1] = np.sqrt(d2.min(axis=1))
+        return dmin
+
+    # Nearby doublet pairs in exact warped 4D units (1.5 <= d4 <= 5.0)
+    pair_a, pair_b = np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    if n_ev >= 2:
+        pa_l, pb_l = [], []
+        chunk = max(1, 250_000 // max(n_ev, 1))
+        for i0 in range(0, n_ev, chunk):
+            i1 = min(i0 + chunk, n_ev)
+            d4 = np.sqrt(((ev_int_w4[i0:i1, None, :] - ev_int_w4[None, :, :]) ** 2).sum(axis=2))
+            ri, rj = np.where((d4 >= 1.5) & (d4 <= 5.0))
+            ri_g = ri + i0
+            ok = ri_g < rj
+            if np.any(ok):
+                pa_l.append(ri_g[ok])
+                pb_l.append(rj[ok])
+        if pa_l:
+            pair_a, pair_b = np.concatenate(pa_l), np.concatenate(pb_l)
+
+    # Burst times for hard negatives (never leak ground-truth -1 mask on real data)
+    burst_times = np.empty(0, dtype=np.float64)
+    P_hint = np.empty((0, 5), dtype=np.float64)
+    if P_win is not None and len(P_win) > 0:
+        P_arr = np.asarray(P_win, dtype=np.float64)
+        P_hint = P_arr[(P_arr[:, 0] >= 0.0) & (P_arr[:, 0] <= win_dur)]
+        if not is_real_data:
+            P_hint = P_hint[P_hint[:, 2] < 0]
+        if len(P_hint) > 0:
+            P_hint = P_hint[np.argsort(P_hint[:, 0])]
+        if len(P_hint) >= 3:
+            nb = max(8, min(512, int(round(win_dur / max(2.0 * st, 1e-2)))))
+            hist, edges = np.histogram(P_hint[:, 0], bins=nb, range=(0.0, win_dur))
+            hot = np.where(hist >= max(3, np.percentile(hist, 85)))[0]
+            if len(hot) > 0:
+                bin_idx = np.clip(np.searchsorted(edges, P_hint[:, 0], side="right") - 1, 0, nb - 1)
+                burst_times = P_hint[np.isin(bin_idx, hot), 0]
+        
+
+    if spike_times is not None and len(spike_times) > 0:
+        sp_in = np.asarray(spike_times, dtype=np.float64)
+        sp_in = sp_in[(sp_in >= 0.0) & (sp_in <= win_dur)]
+        if len(sp_in) > 0:
+            burst_times = np.concatenate([burst_times, sp_in]) if len(burst_times) > 0 else sp_in
+
+    def _pick_ev_idx(n):
+        if n <= 0 or n_ev == 0:
+            return np.empty(0, dtype=np.int64)
+        order = np.argsort(-ev_w * np.random.uniform(0.6, 1.4, size=n_ev))
+        out, cap = [], max(1, int(max_per_ev))
+        for _ in range(cap):
+            for ei in order:
+                if len(out) >= n:
+                    break
+                out.append(ei)
+            if len(out) >= n:
+                break
+        if len(out) < n:
+            out.extend(np.random.choice(n_ev, size=n - len(out), replace=True, p=ev_w / ev_w.sum()).tolist())
+        return np.asarray(out, dtype=np.int64)
+
+    def _sample_shell(n, r_lo_k, r_hi_k):
+        ei = _pick_ev_idx(n)
+        if len(ei) == 0:
+            return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+        u4 = np.random.randn(len(ei), 4)
+        u4 /= np.maximum(np.linalg.norm(u4, axis=1, keepdims=True), 1e-8)
+        r_k = np.random.uniform(r_lo_k, r_hi_k, size=len(ei))
+        lla = _enu_offset_and_bound(
+            ev_int[ei, :3],
+            dE_m=u4[:, 0] * r_k * sx, dN_m=u4[:, 1] * r_k * sx, dU_m=u4[:, 2] * r_k * sz,
+            lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+            is_global_lon=wrap_glob, depth_floor_fn=depth_floor_fn, a=a_f, e=e_f, use_spherical=use_sph,
+        )
+        t = reflect_bounds(ev_int[ei, 3] + u4[:, 3] * r_k * st, 0.0, win_dur)
+        return lla, t
+
+    def _sample_gaps(n):
+        if n <= 0 or len(pair_a) == 0:
+            return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+        sel = np.random.choice(len(pair_a), size=n, replace=(n > len(pair_a)))
+        ia, ib = pair_a[sel], pair_b[sel]
+        alpha = np.random.uniform(0.25, 0.75, size=n)
+        mid_ecef = (1.0 - alpha[:, None]) * ev_int_ecef[ia] + alpha[:, None] * ev_int_ecef[ib]
+        mid_lla = ecef2lla(mid_ecef, a=a_f, e=e_f)
+        mid_lla[:, 2] = (1.0 - alpha) * ev_int[ia, 2] + alpha * ev_int[ib, 2]
+        mid_t = (1.0 - alpha) * ev_int[ia, 3] + alpha * ev_int[ib, 3]
+
+        u4 = np.random.randn(n, 4)
+        u4 /= np.maximum(np.linalg.norm(u4, axis=1, keepdims=True), 1e-8)
+        jit_k = np.random.uniform(0.0, 0.6, size=n)
+        lla = _enu_offset_and_bound(
+            mid_lla,
+            dE_m=u4[:, 0] * jit_k * sx, dN_m=u4[:, 1] * jit_k * sx, dU_m=u4[:, 2] * jit_k * sz,
+            lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+            is_global_lon=wrap_glob, depth_floor_fn=depth_floor_fn, a=a_f, e=e_f, use_spherical=use_sph,
+        )
+        t = reflect_bounds(mid_t + u4[:, 3] * jit_k * st, 0.0, win_dur)
+        return lla, t
+
+    def _sample_ext_ring(n):
+        if n <= 0 or not has_ext:
+            return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+        ol, ot, need = [], [], n
+        for _ in range(8):
+            if need <= 0:
+                break
+            m = max(64, need * 8)
+            el, elo, ed, _ = _sample_uniform_box(
+                m, lat_range=ext_lat, lon_range=ext_lon, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            outside = _signed_box_margin_m(
+                el, elo, lat_range, lon_range, a=a_f, e=e_f, use_spherical=use_sph
+            ) < 0.0
+            if np.any(outside):
+                take = min(need, int(outside.sum()))
+                ol.append(np.column_stack((el[outside][:take], elo[outside][:take], ed[outside][:take])))
+                ot.append(_sample_weighted_times(take, win_dur, st, t_weight_fn=t_weight_fn))
+                need -= take
+        lla_ext = np.vstack(ol) if ol else np.empty((0, 3), dtype=np.float64)
+        t_ext = np.concatenate(ot) if ot else np.empty(0, dtype=np.float64)
+        if len(lla_ext) < n:
+            bl, blo, bd, _ = _sample_uniform_box(
+                n - len(lla_ext), lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            bt = _sample_weighted_times(n - len(lla_ext), win_dur, st, t_weight_fn=t_weight_fn)
+            fb = np.column_stack((bl, blo, bd))
+            lla_ext = np.vstack([lla_ext, fb]) if len(lla_ext) > 0 else fb
+            t_ext = np.concatenate([t_ext, bt]) if len(t_ext) > 0 else bt
+        return lla_ext[:n], t_ext[:n]
+
+    def _sample_bg(n):
+        if n <= 0:
+            return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+        n_ext = int(round(n * np.clip(ext_bg_frac, 0.0, 1.0))) if has_ext else 0
+        n_in = n - n_ext
+        parts_bl, parts_bt = [], []
+        if n_in > 0:
+            bl, blo, bd, _ = _sample_uniform_box(
+                n_in, lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            parts_bl.append(np.column_stack((bl, blo, bd)))
+            parts_bt.append(_sample_weighted_times(n_in, win_dur, st, t_weight_fn=t_weight_fn))
+        if n_ext > 0:
+            el, et = _sample_ext_ring(n_ext)
+            parts_bl.append(el)
+            parts_bt.append(et)
+        return np.vstack(parts_bl), np.concatenate(parts_bt)
+
+    def _sample_hard_neg(n):
+        if n <= 0:
+            return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+        w_sta = 0.40 if n_sta > 0 else 0.0
+        w_bst = 0.35 if (len(burst_times) > 0 and n_sta > 0) else 0.0
+        w_edg = 0.25 if has_h_edge else 0.0
+        if (w_sta + w_bst + w_edg) <= 0.0:
+            return _sample_bg(n)
+
+        wt = np.array([w_sta, w_bst, w_edg], dtype=np.float64)
+        wt /= wt.sum()
+        n_sta_neg, n_bst_neg = int(round(n * wt[0])), int(round(n * wt[1]))
+        n_edg_neg = max(0, n - n_sta_neg - n_bst_neg)
+        lla_parts, t_parts = [], []
+
+        def _take_far(c_lla, c_t, need, out_l, out_t):
+            ok = _d4_min_to_all(c_lla, c_t) >= 3.0
+            c_lla, c_t = c_lla[ok], c_t[ok]
+            take = min(need, len(c_lla))
+            if take > 0:
+                out_l.append(c_lla[:take])
+                out_t.append(c_t[:take])
+            return need - take
+
+        # (a) Station-adjacent empty space
+        ol, ot, need = [], [], n_sta_neg
+        for _ in range(3):
+            if need <= 0:
+                break
+            m = max(16, need * 2)
+            anch = np.random.choice(n_sta, size=m, replace=True, p=sta_p)
+            u = np.random.randn(m, 3)
+            u /= np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-8)
+            r_k = np.random.uniform(0.1, 2.5, size=m)
+            c_lla = _enu_offset_and_bound(
+                locs_arr[anch], u[:, 0] * r_k * sx, u[:, 1] * r_k * sx, u[:, 2] * r_k * sz,
+                lat_range, lon_range, depth_range, is_global_lon=wrap_glob,
+                depth_floor_fn=depth_floor_fn, a=a_f, e=e_f, use_spherical=use_sph,
+            )
+            need = _take_far(c_lla, _sample_weighted_times(m, win_dur, st, t_weight_fn=t_weight_fn), need, ol, ot)
+        if ol:
+            lla_parts.append(np.vstack(ol))
+            t_parts.append(np.concatenate(ot))
+
+        # (b) Spikes / dense unassociated-pick bursts
+        ol, ot, need = [], [], n_bst_neg
+        p_times_sorted = P_hint[:, 0] if len(P_hint) > 0 else None
+        # win_half = max(2.0 * st, 3.0)
+        # win_half = 2.0 * st
+        win_half = 2.0 * st
+        for _ in range(3):
+            if need <= 0:
+                break
+            m = max(16, need * 2)
+            tb = reflect_bounds(
+                np.random.choice(burst_times, size=m, replace=True) + np.random.randn(m) * (0.5 * st), 0.0, win_dur
+            )
+            anch = np.random.choice(n_sta, size=m, replace=True, p=sta_p)
+            if p_times_sorted is not None:
+                lo_i = np.searchsorted(p_times_sorted, tb - win_half, side="left")
+                hi_i = np.searchsorted(p_times_sorted, tb + win_half, side="right")
+                for j in range(m):
+                    if hi_i[j] > lo_i[j]:
+                        st_j = int(P_hint[np.random.randint(lo_i[j], hi_i[j]), 1])
+                        if 0 <= st_j < n_sta:
+                            anch[j] = st_j
+            u = np.random.randn(m, 3)
+            u /= np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-8)
+            r_k = np.random.uniform(0.0, 2.0, size=m)
+            c_lla = _enu_offset_and_bound(
+                locs_arr[anch], u[:, 0] * r_k * sx, u[:, 1] * r_k * sx, u[:, 2] * r_k * sz,
+                lat_range, lon_range, depth_range, is_global_lon=wrap_glob,
+                depth_floor_fn=depth_floor_fn, a=a_f, e=e_f, use_spherical=use_sph,
+            )
+            need = _take_far(c_lla, tb, need, ol, ot)
+        if ol:
+            lla_parts.append(np.vstack(ol))
+            t_parts.append(np.concatenate(ot))
+
+        # (c) Edge strip: interior (0.5-3.0 kernels in) + exterior halo when padded
+        open_edges = (["S"] if lat_lo > -89.9 else []) + (["N"] if lat_hi < 89.9 else []) + ([] if wrap_glob else ["W", "E"])
+        ext_edges = (
+            (["S"] if s_pad > 1e-6 else [])
+            + (["N"] if n_pad > 1e-6 else [])
+            + (["W"] if w_pad > 1e-6 else [])
+            + (["E"] if e_pad > 1e-6 else [])
+        )
+        lon0 = float(lon_range[0])
+        ol, ot = [], []
+
+        if ext_edges and n_edg_neg > 0:
+            need_ext = n_edg_neg // 2
+            need_in = n_edg_neg - need_ext
+        else:
+            need_ext = 0
+            need_in = n_edg_neg
+
+        for _ in range(3):
+            if need_in <= 0 or not open_edges:
+                break
+            m = max(16, need_in * 2)
+            bl, blo, bd, _ = _sample_uniform_box(
+                m, lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            M, N = _wgs84_radii(bl, a_f, e_f)
+            inset_m = np.random.uniform(0.5, 3.0, size=m) * sx
+            dlat = np.rad2deg(inset_m / M)
+            dlon = np.rad2deg(inset_m / (N * np.maximum(np.cos(np.deg2rad(bl)), 1e-3)))
+            pick_e = np.random.choice(open_edges, size=m)
+            for ec in open_edges:
+                mk = pick_e == ec
+                if not np.any(mk):
+                    continue
+                if ec == "S":
+                    bl[mk] = reflect_bounds(lat_lo + dlat[mk], lat_lo, lat_hi)
+                elif ec == "N":
+                    bl[mk] = reflect_bounds(lat_hi - dlat[mk], lat_lo, lat_hi)
+                elif ec == "W":
+                    blo[mk] = _wrap_or_reflect_lon(lon0 + dlon[mk], lon_range, is_global_lon=False)
+                elif ec == "E":
+                    blo[mk] = _wrap_or_reflect_lon(lon0 + dlon_span - dlon[mk], lon_range, is_global_lon=False)
+            if depth_floor_fn is not None:
+                z_fl = eval_depth_floor_m(np.column_stack((bl, blo)), depth_floor_fn)
+                bd = np.clip(bd, np.clip(z_fl, float(min(depth_range)), float(max(depth_range))), float(max(depth_range)))
+            c_lla = np.column_stack((bl, blo, bd))
+            need_in = _take_far(c_lla, _sample_weighted_times(m, win_dur, st, t_weight_fn=t_weight_fn), need_in, ol, ot)
+
+        for _ in range(3):
+            if need_ext <= 0 or not ext_edges:
+                break
+            m = max(16, need_ext * 2)
+            bl, blo, bd, _ = _sample_uniform_box(
+                m, lat_range=lat_range, lon_range=lon_range, depth_range=depth_range,
+                win_dur=win_dur, depth_floor_fn=depth_floor_fn, equal_volume=equal_volume, a=a_f, e=e_f,
+            )
+            M, N = _wgs84_radii(bl, a_f, e_f)
+            outset_m = np.random.uniform(0.5, 3.0, size=m) * sx
+            dlat = np.rad2deg(outset_m / M)
+            dlon = np.rad2deg(outset_m / (N * np.maximum(np.cos(np.deg2rad(bl)), 1e-3)))
+            pick_e = np.random.choice(ext_edges, size=m)
+            for ec in ext_edges:
+                mk = pick_e == ec
+                if not np.any(mk):
+                    continue
+                if ec == "S":
+                    d_s = np.where(dlat[mk] <= s_pad, dlat[mk], np.random.uniform(1e-6, s_pad, size=mk.sum()))
+                    bl[mk] = lat_lo - d_s
+                elif ec == "N":
+                    d_n = np.where(dlat[mk] <= n_pad, dlat[mk], np.random.uniform(1e-6, n_pad, size=mk.sum()))
+                    bl[mk] = lat_hi + d_n
+                elif ec == "W":
+                    d_w = np.where(dlon[mk] <= w_pad, dlon[mk], np.random.uniform(1e-6, w_pad, size=mk.sum()))
+                    blo[mk] = _wrap_or_reflect_lon(lon0 - d_w, ext_lon, is_global_lon=False)
+                elif ec == "E":
+                    d_e = np.where(dlon[mk] <= e_pad, dlon[mk], np.random.uniform(1e-6, e_pad, size=mk.sum()))
+                    blo[mk] = _wrap_or_reflect_lon(lon1 + d_e, ext_lon, is_global_lon=False)
+            if depth_floor_fn is not None:
+                z_fl = eval_depth_floor_m(np.column_stack((bl, blo)), depth_floor_fn)
+                bd = np.clip(bd, np.clip(z_fl, float(min(depth_range)), float(max(depth_range))), float(max(depth_range)))
+            c_lla = np.column_stack((bl, blo, bd))
+            need_ext = _take_far(c_lla, _sample_weighted_times(m, win_dur, st, t_weight_fn=t_weight_fn), need_ext, ol, ot)
+
+        if ol:
+            lla_parts.append(np.vstack(ol))
+            t_parts.append(np.concatenate(ot))
+
+
+        lla_all = np.vstack(lla_parts) if lla_parts else np.empty((0, 3), dtype=np.float64)
+        t_all = np.concatenate(t_parts) if t_parts else np.empty(0, dtype=np.float64)
+        if len(lla_all) < n:
+            b_l, b_t = _sample_bg(n - len(lla_all))
+            lla_all = np.vstack([lla_all, b_l]) if len(lla_all) > 0 else b_l
+            t_all = np.concatenate([t_all, b_t]) if len(t_all) > 0 else b_t
+        return lla_all[:n], t_all[:n]
+
+    if n_ev == 0:
+        n_hn = int(round(n_src_query * 0.45))
+        hl, ht = _sample_hard_neg(n_hn)
+        bl, bt = _sample_bg(n_src_query - n_hn)
+        parts_l = [p for p in (hl, bl) if len(p) > 0]
+        parts_t = [p for p in (ht, bt) if len(p) > 0]
+    else:
+        r = dict(bucket_ratios)
+        if len(pair_a) == 0:
+            g = r.get("gap", 0.0)
+            r["gap"] = 0.0
+            r["tight"] = r.get("tight", 0.0) + 0.6 * g
+            r["shoulder"] = r.get("shoulder", 0.0) + 0.4 * g
+        sr = max(1e-8, sum(r.values()))
+        n_tight = int(round(n_src_query * r.get("tight", 0.0) / sr))
+        n_shldr = int(round(n_src_query * r.get("shoulder", 0.0) / sr))
+        n_gap = int(round(n_src_query * r.get("gap", 0.0) / sr))
+        n_hn = int(round(n_src_query * r.get("hard_neg", 0.0) / sr))
+        n_bg = max(0, n_src_query - n_tight - n_shldr - n_gap - n_hn)
+
+        parts_l, parts_t = [], []
+        for lla_p, t_p in (
+            _sample_shell(n_tight, 0.0, 1.5),
+            _sample_shell(n_shldr, 1.5, 4.0),
+            _sample_gaps(n_gap),
+            _sample_hard_neg(n_hn),
+            _sample_bg(n_bg),
+        ):
+            if len(lla_p) > 0:
+                parts_l.append(lla_p)
+                parts_t.append(t_p)
+
+    x_out = np.vstack(parts_l)
+    t_out = np.concatenate(parts_t)
+    if len(x_out) < n_src_query:
+        b_l, b_t = _sample_bg(n_src_query - len(x_out))
+        x_out = np.vstack([x_out, b_l])
+        t_out = np.concatenate([t_out, b_t])
+    elif len(x_out) > n_src_query:
+        sel = np.random.choice(len(x_out), size=n_src_query, replace=False)
+        x_out, t_out = x_out[sel], t_out[sel]
+
+    perm = np.random.permutation(len(x_out))
+    return x_out[perm], t_out[perm]
+
+
+def sample_dense_queries(
+    x_query,
+    x_query_t,
+    prob,
+    lat_range=(-90.0, 90.0),
+    lon_range=(-180.0, 180.0),
+    depth_range=(-700000.0, 0.0),
+    src_x_kernel_m=5000.0,
+    src_depth_kernel_m=5000.0,
+    src_t_kernel=1.0,
+    win_dur=370.0,
+    n_frac_focused_queries=0.2,
+    replace=False,
+    randomize=False,
+    baseline=0.2,
+    is_global_lon=None,
+    depth_floor_fn=None,
+    equal_volume=True,
+    a=WGS84_A,
+    e=WGS84_E,
+):
+    """Hard-negative error feedback sampler using WGS84 perturbations (with optional depth_floor_fn) in [0, win_dur]."""
+    x_query_sample = np.copy(x_query)
+    x_query_sample_t = np.copy(x_query_t)
+    n_spc_query = len(x_query)
+    ind_overwrite = np.empty(0, dtype=int)
+
+    if not (0.0 <= float(n_frac_focused_queries) <= 1.0):
+        raise ValueError(f"n_frac_focused_queries must be in [0, 1], got {n_frac_focused_queries}")
+    if baseline is not None and not (0.0 <= float(baseline) <= 0.5):
+        raise ValueError(f"baseline must be in [0, 0.5] or None, got {baseline}")
+
+    dlon = float(dlon_diff(lon_range))
+    if is_global_lon is None:
+        is_global_lon = dlon >= 360.0 - 1e-9
+
+    prob_arr = np.asarray(prob, dtype=np.float64)
+    # if prob_arr.shape[0] != n_spc_query:
+    if prob_arr.ndim != 1 or prob_arr.shape[0] != n_spc_query:
+        raise ValueError(f"prob length ({prob_arr.shape[0]}) must match x_query length ({n_spc_query}).")
+
+    valid_mask = np.isfinite(prob_arr) & (prob_arr > 0.0)
+    has_valid_prob = bool(np.any(valid_mask))
+    if has_valid_prob:
+        prob1 = np.zeros(n_spc_query, dtype=np.float64)
+        prob1[valid_mask] = prob_arr[valid_mask]
+        if baseline is not None and float(baseline) > 0.0:
+            q_low = np.quantile(prob_arr[valid_mask], float(baseline))
+            q_high = np.quantile(prob_arr[valid_mask], 1.0 - float(baseline))
+            prob1[(prob_arr <= q_low) & valid_mask] = q_low
+            prob1[(prob_arr >= q_high) & valid_mask] = q_high
+        prob_norm = prob1 / prob1.sum()
+    else:
+        prob_norm = np.zeros(n_spc_query, dtype=np.float64)
+
+    n_focused = int(float(n_frac_focused_queries) * n_spc_query)
+
+    if (n_spc_query > 0) and (n_focused > 0) and has_valid_prob:
+        ind_overwrite = np.sort(np.random.choice(n_spc_query, size=n_focused, replace=False))
+        ind_source_focused = np.random.choice(n_spc_query, p=prob_norm, size=n_focused, replace=True)
+
+        new_lat, new_lon, new_depth, new_t = perturb_wgs84(
+            base_lat_deg=x_query[ind_source_focused, 0],
+            base_lon_deg=x_query[ind_source_focused, 1],
+            base_depth_m=x_query[ind_source_focused, 2],
+            base_t_s=x_query_t[ind_source_focused],
+            src_x_kernel_m=src_x_kernel_m,
+            src_depth_kernel_m=src_depth_kernel_m,
+            src_t_kernel=src_t_kernel,
+            lat_range=lat_range,
+            lon_range=lon_range,
+            depth_range=depth_range,
+            win_dur=win_dur,
+            is_global_lon=is_global_lon,
+            depth_floor_fn=depth_floor_fn,
+            a=a,
+            e=e,
+        )
+
+        x_query_sample[ind_overwrite] = np.column_stack((new_lat, new_lon, new_depth))
+        x_query_sample_t[ind_overwrite] = new_t
+
+        if randomize:
+            keep_mask = np.ones(n_spc_query, dtype=bool)
+            keep_mask[ind_overwrite] = False
+            ind_fixed = np.flatnonzero(keep_mask)
+            if len(ind_fixed) > 0:
+                rand_lats, rand_lons, rand_depths, rand_times = _sample_uniform_box(
+                    len(ind_fixed),
+                    lat_range=lat_range,
+                    lon_range=lon_range,
+                    depth_range=depth_range,
+                    win_dur=win_dur,
+                    depth_floor_fn=depth_floor_fn,
+                    equal_volume=equal_volume, 
+                    a=a, e=e
+                )
+                x_query_sample[ind_fixed] = np.column_stack((rand_lats, rand_lons, rand_depths))
+                x_query_sample_t[ind_fixed] = rand_times
+
+    if replace:
+        return x_query_sample, x_query_sample_t
+    return x_query_sample[ind_overwrite], x_query_sample_t[ind_overwrite]
+
+
+def compute_source_labels_warped(
+    x_query_warped: np.ndarray,
+    x_query_t: np.ndarray,
+    src_warped: np.ndarray,
+    src_t: np.ndarray,
+    src_kernel_warped_m: float,
+    src_t_kernel_s: float,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """
+    Computes isotropic 4D Gaussian source targets in the model's warped 3D space
+    (where depth is already scaled by `depth_boost` and horizontal coords follow curved Earth).
+    """
+    src_kernel_warped_m = float(src_kernel_warped_m)
+    src_t_kernel_s = float(src_t_kernel_s)
+    if src_kernel_warped_m <= 0.0 or src_t_kernel_s <= 0.0:
+        raise ValueError(
+            f"Kernel widths must be > 0, got spatial={src_kernel_warped_m}, time={src_t_kernel_s}"
+        )
+
+    n_q = len(x_query_warped)
+    if len(src_warped) == 0 or n_q == 0:
+        return np.zeros((n_q, 1), dtype=np.float32)
+
+    q_sp = np.asarray(x_query_warped, dtype=np.float64)
+    s_sp = np.asarray(src_warped, dtype=np.float64)
+    q_t = np.asarray(x_query_t, dtype=np.float64).reshape(-1)
+    s_t = np.asarray(src_t, dtype=np.float64).reshape(-1)
+    if q_t.shape[0] != n_q or s_t.shape[0] != len(s_sp):
+        raise ValueError("Time vector lengths must match spatial array lengths.")
+
+    inv_sp2 = 1.0 / (src_kernel_warped_m * src_kernel_warped_m)
+    inv_t2 = 1.0 / (src_t_kernel_s * src_t_kernel_s)
+
+    # Keep peak intermediate buffer <= ~16M float64 pairs regardless of len(src_warped)
+    step = max(1, min(int(chunk_size), max(1, 16_000_000 // max(len(s_sp), 1))))
+    lbls = np.empty((n_q, 1), dtype=np.float32)
+    for i0 in range(0, n_q, step):
+        i1 = min(i0 + step, n_q)
+        d_sp_sq = ((q_sp[i0:i1, None, :] - s_sp[None, :, :]) ** 2).sum(axis=2) * inv_sp2
+        d_t_sq = ((q_t[i0:i1, None] - s_t[None, :]) ** 2) * inv_t2
+        lbls[i0:i1, 0] = np.exp(-0.5 * (d_sp_sq + d_t_sq)).max(axis=1)
+    return lbls
 
 
 def _build_domain_scale_params(

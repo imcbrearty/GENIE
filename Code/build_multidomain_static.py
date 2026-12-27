@@ -249,12 +249,117 @@ def sample_global_tiered_subdomain(
 
 
 
+def load_afrl_day_jobs(args):
+	manifest_path = pathlib.Path(args.afrl_manifest).resolve()
+	m = torch.load(manifest_path, map_location="cpu", weights_only=False)
+	all_days = [
+		d for d in m["days"]
+		if args.afrl_start_year <= int(d["year"]) <= args.afrl_end_year
+	]
+	all_days.sort(key=lambda r: (int(r["year"]), int(r["doy"])))
+	# Round-robin balances sparse early years and dense 2020s days across SLURM tasks
+	my_days = all_days[args.task_idx :: args.num_tasks]
+	if args.afrl_max_days is not None:
+		my_days = my_days[: args.afrl_max_days]
+	return my_days, manifest_path
+
+
+def load_afrl_day_subdomain(
+	job: dict,
+	min_sta: int = 4,
+	max_depth_km: float = 700.0,
+	max_elev_m: float = 0.0,
+):
+	day_path = pathlib.Path(job["path"])
+	day_obj = torch.load(day_path, map_location="cpu", weights_only=False)
+	locs_sub = np.asarray(day_obj["locs_use"], dtype=np.float64)  # DO NOT reorder or dedupe
+	n_sta = len(locs_sub)
+	if n_sta < min_sta:
+		return None, f"n_sta={n_sta} < min_sta={min_sta}"
+	if not np.all(np.isfinite(locs_sub)):
+		return None, "non_finite_locs_use"
+
+	stas_sub = np.asarray(day_obj["stas_use"])
+	nets_sub = np.full(n_sta, "IMS")
+	assert len(stas_sub) == n_sta and len(day_obj["global_sta_idx"]) == n_sta, (
+		f"Station array length mismatch in {day_path}"
+	)
+
+	win_lat = np.array([-90.0, 90.0], dtype=np.float64)
+	win_lon = np.array([-180.0, 180.0], dtype=np.float64)
+	depth_range = np.array([-float(max_depth_km) * 1000.0, float(max_elev_m)], dtype=np.float64)
+
+	sample = (
+		locs_sub,
+		stas_sub,
+		nets_sub,
+		win_lat,
+		win_lon,
+		win_lat.copy(),
+		win_lon.copy(),
+		depth_range,
+		False,  # is_corrupt
+	)
+	day_meta = {
+		"day_path": str(day_path.resolve()),
+		"year": int(job["year"]),
+		"month": int(job["month"]),
+		"doy": int(job["doy"]),
+		"day_t0": float(job["day_t0"]),
+		"global_sta_idx": day_obj["global_sta_idx"],
+	}
+	return (sample, day_meta), None
+
+
+def _afrl_manifest_row(out_path: pathlib.Path, job: dict) -> dict:
+	return {
+		"domain_path": str(out_path.resolve()),
+		"day_path": str(pathlib.Path(job["path"]).resolve()),
+		"year": int(job["year"]),
+		"month": int(job["month"]),
+		"doy": int(job["doy"]),
+		"day_t0": float(job["day_t0"]),
+		"n_stations": int(job["n_stations"]),
+		"n_events": int(job["n_events"]),
+		"n_picks": int(job["n_picks"]),
+		"n_dropped_events": int(job.get("n_dropped_events", 0)),
+		"n_assocs": int(job["n_assocs"]),
+	}
+
+
+def merge_afrl_synced_manifests(out_dir: pathlib.Path, source_manifest: pathlib.Path):
+	manifest_dir = out_dir / "manifests"
+	shard_files = sorted(manifest_dir.glob("manifest_task_*.pt"))
+	all_days, all_skipped = [], []
+	for sf in shard_files:
+		d = torch.load(sf, map_location="cpu", weights_only=False)
+		all_days.extend(d.get("days", []))
+		all_skipped.extend(d.get("skipped", []))
+	all_days.sort(key=lambda r: (int(r["year"]), int(r["doy"])))
+	all_skipped.sort(key=lambda r: (int(r["year"]), int(r["doy"])))
+
+	manifest_path = out_dir / "afrl_synced_manifest.pt"
+	tmp_path = str(manifest_path) + ".tmp"
+	torch.save(
+		{
+			"source_afrl_manifest": str(source_manifest.resolve()),
+			"days": all_days,
+			"skipped": all_skipped,
+		},
+		tmp_path,
+	)
+	os.replace(tmp_path, manifest_path)
+	print(
+		f"[Merge] Combined {len(shard_files)} shards -> "
+		f"{len(all_days)} built, {len(all_skipped)} skipped -> {manifest_path}"
+	)
+
 
 def main():
 	parser = argparse.ArgumentParser(description="Multi-Domain Stage 1: Build Random & Global Static Domain States")
 	parser.add_argument("--stations_npz", type=str, default="global_candidate_stations.npz")
 	parser.add_argument("--vel_dir", type=str, default="/scratch/users/imcbrear/Sparse/VelocityModels")
-	parser.add_argument("--out_dir", type=str, default="/scratch/users/imcbrear/Sparse/Domains") # TrainingData/MultiDomain_Static
+	parser.add_argument("--out_dir", type=str, default="/scratch/users/imcbrear/Sparse/Domains")
 	parser.add_argument("--n_domains", type=int, default=100)
 	parser.add_argument("--start_idx", type=int, default=0)
 	parser.add_argument("--tier", type=str, default="all", choices=["all"] + TIER_ORDER)
@@ -262,12 +367,9 @@ def main():
 						help="Upper tier cap when --tier all (e.g., large_regional for ~50x50 deg max)")
 	parser.add_argument("--corrupt_rate", type=float, default=0.30)
 	parser.add_argument("--min_spc_allowed", type=float, default=250.0)
-	parser.add_argument("--max_deg_primary", type=float, default=95.0) # 85.0
-	# parser.add_argument("--single_level", action="store_true", help="Save a single full-domain medium-res spatial graph")
+	parser.add_argument("--max_deg_primary", type=float, default=95.0)
 	parser.add_argument("--single_level", action="store_true", default=True,
 						help="Save a single full-domain medium-res spatial graph")
-	# parser.add_argument("--multi_level", action="store_false", dest="single_level",
-	#                     help="Build full multi-resolution hierarchy instead of a single level")
 	parser.add_argument("--res_quantile", type=float, default=0.50, help="Quantile of Jacobian resolution for single-level graph")
 	parser.add_argument("--sidelobe_scale", type=float, default=0.5, help="Multiplier on avg side-lobe span for auto window duration")
 	parser.add_argument("--seed", type=int, default=None, help="Random seed for this worker")
@@ -275,7 +377,7 @@ def main():
 	parser.add_argument("--depth_floor_path", type=str, default="global_depth_floor_025deg.pt",
 						help="Optional path to LatLonSurfaceGrid .pt file (e.g. global_depth_floor_025deg_smooth.pt)")
 	parser.add_argument("--depth_floor_prob", type=float, default=0.5,
-						help="Probability of applying the depth floor on global domains")
+						help="Probability of applying the depth floor on global domains (set 1.0 to force on AFRL)")
 	parser.add_argument("--depth_floor_buffer_m", type=float, default=0.0,
 						help="Optional vertical shift in meters (negative = deeper) applied to depth floor")
 	parser.add_argument(
@@ -285,12 +387,35 @@ def main():
 		help="Weight source-graph edges in normalized 4D resolution units (--no-weight_src_graph to disable).",
 	)
 
+	# --- AFRL per-day subset mode ---
+	parser.add_argument("--afrl_manifest", type=str, default=None,
+						help="If set, build one forced-global domain per AFRL day from afrl_day_manifest.pt")
+	parser.add_argument("--afrl_vel_cache", type=str, default=None,
+						help="Fixed TauP velocity cache (.npz) used for every AFRL day")
+	parser.add_argument("--afrl_start_year", type=int, default=2000)
+	parser.add_argument("--afrl_end_year", type=int, default=2023)
+	parser.add_argument("--afrl_min_sta", type=int, default=4,
+						help="Skip days with fewer active stations (must be >= 4 for adaptive probes)")
+	parser.add_argument("--afrl_max_depth_km", type=float, default=700.0)
+	parser.add_argument("--afrl_max_elev_m", type=float, default=0.0)
+	parser.add_argument("--afrl_max_days", type=int, default=None, help="Cap days per task for benchmarking")
+	parser.add_argument("--skip_existing", action="store_true")
+	parser.add_argument("--merge_manifests", action="store_true")
+	parser.add_argument("--task_idx", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_ID", 0)))
+	parser.add_argument("--num_tasks", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_COUNT", 1)))
 
 	args = parser.parse_args()
 
 	BASE_DIR = pathlib.Path().absolute()
-	OUT_DIR = BASE_DIR / args.out_dir
+	out_arg = pathlib.Path(args.out_dir)
+	OUT_DIR = out_arg.resolve() if out_arg.is_absolute() else (BASE_DIR / out_arg).resolve()
 	OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+	is_afrl_mode = args.afrl_manifest is not None
+	if args.merge_manifests:
+		assert is_afrl_mode, "--afrl_manifest is required with --merge_manifests"
+		merge_afrl_synced_manifests(OUT_DIR, pathlib.Path(args.afrl_manifest).resolve())
+		return
 
 	with open("config.yaml", "r") as f:
 		config = yaml.safe_load(f)
@@ -305,11 +430,9 @@ def main():
 	device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 	name_of_project = config["name_of_project"]
 	use_spherical_cfg = bool(config.get("use_spherical", False))
+	assert use_spherical_cfg is False, "Expected use_spherical=False (WGS84 ellipsoidal)"
 	k_sta_edges = int(config.get("k_sta_edges", 10))
 	k_spc_edges = int(config.get("k_spc_edges", 12))
-
-
-	# n_cycles_cfg = int(config.get("n_cycles", 6))
 	use_nn_trv = bool(config.get("train_travel_time_neural_network", True))
 
 	max_src_sta_dist_km = deg_to_chord_km(args.max_deg_primary)
@@ -324,47 +447,79 @@ def main():
 		"global":         14,
 	}
 
+	afrl_jobs = []
+	cached_trv_bundle = None
+	afrl_vel_cache_path = None
+	manifest_rows = []
+	skipped_rows = []
 
-	# 1. Index per-tier velocity model bank
-	vel_dir = BASE_DIR / args.vel_dir
-	vel_bank = {}
-	for t in TIER_ORDER:
-		matches = sorted(glob.glob(str(vel_dir / f"cache_{t}_*.npz")))
-		if matches:
-			vel_bank[t] = matches
-	print("[INFO] Velocity bank counts:", {t: len(v) for t, v in vel_bank.items()})
+	if is_afrl_mode:
+		assert args.afrl_vel_cache is not None, "--afrl_vel_cache is required with --afrl_manifest"
+		assert args.afrl_min_sta >= 4, "--afrl_min_sta must be >= 4 for sample_adaptive_uniform_probes"
+		afrl_vel_cache_path = str(pathlib.Path(args.afrl_vel_cache).resolve())
+		assert os.path.exists(afrl_vel_cache_path), f"AFRL vel cache not found: {afrl_vel_cache_path}"
 
-	# 2. Load global candidate station pool & build 3D ECEF KDTree once
-	sta_path = BASE_DIR / args.stations_npz
-	with np.load(sta_path) as z_sta:
-		locs_all = z_sta["locs"].astype(np.float64)
-		stas_all = z_sta["stas"]
-		nets_all = z_sta["nets"] if "nets" in z_sta.files else np.full(len(locs_all), "UNK")
-
-	tree_ecef = cKDTree(lla2ecef(locs_all))
-	print(f"[INFO] Loaded {len(locs_all)} global candidate stations from {sta_path.name}")
-
-	if args.tier == "all":
-		tiers_pool = TIER_ORDER[: TIER_ORDER.index(args.max_tier) + 1]
+		afrl_jobs, src_manifest_path = load_afrl_day_jobs(args)
+		cached_trv_bundle = build_associator_trv_models(
+			model_type="taup",
+			primary_cache_path=afrl_vel_cache_path,
+			auto_build_cache=False,
+			taup_model_name=None,
+			phases=("P", "S"),
+			max_deg=None,
+			max_depth_km=None,
+		)
+		device = cached_trv_bundle[4]
+		print(
+			f"[AFRL Task {args.task_idx}/{args.num_tasks}] Assigned {len(afrl_jobs)} days "
+			f"from {src_manifest_path.name} | vel={os.path.basename(afrl_vel_cache_path)} | "
+			f"depth_floor_prob={args.depth_floor_prob:.2f} | max_deg_primary={args.max_deg_primary}"
+		)
+		if args.depth_floor_path is not None and args.depth_floor_prob < 1.0:
+			print(
+				f"[WARN] --depth_floor_prob is {args.depth_floor_prob:.2f} (< 1.0); "
+				"pass --depth_floor_prob 1.0 to apply the depth floor on every AFRL day."
+			)
 	else:
-		tiers_pool = [args.tier]
-	print(f"[INFO] Sampling tiers: {tiers_pool}")
+		# 1. Index per-tier velocity model bank
+		vel_dir = BASE_DIR / args.vel_dir
+		vel_bank = {}
+		for t in TIER_ORDER:
+			matches = sorted(glob.glob(str(vel_dir / f"cache_{t}_*.npz")))
+			if matches:
+				vel_bank[t] = matches
+		print("[INFO] Velocity bank counts:", {t: len(v) for t, v in vel_bank.items()})
 
-	# deg_pad_base = 0.0
+		# 2. Load global candidate station pool & build 3D ECEF KDTree once
+		sta_path = BASE_DIR / args.stations_npz
+		with np.load(sta_path) as z_sta:
+			locs_all = z_sta["locs"].astype(np.float64)
+			stas_all = z_sta["stas"]
+			nets_all = z_sta["nets"] if "nets" in z_sta.files else np.full(len(locs_all), "UNK")
+
+		tree_ecef = cKDTree(lla2ecef(locs_all))
+		print(f"[INFO] Loaded {len(locs_all)} global candidate stations from {sta_path.name}")
+
+		if args.tier == "all":
+			tiers_pool = TIER_ORDER[: TIER_ORDER.index(args.max_tier) + 1]
+		else:
+			tiers_pool = [args.tier]
+		print(f"[INFO] Sampling tiers: {tiers_pool}")
+
 	noise_kwargs = dict(
 		sigma_pick=0.18,
 		gamma_path=0.22,
 		sigma_sta_static=0.35,
 		s_wave_multiplier=2.1,
 		apply_systemic_bias=True,
-		total_bias=0.04, # 0.06
+		total_bias=0.04,
 		frac_bias_s_ratio=0.4,
 		scale_extra=1.0,
 	)
 
-
 	depth_floor_grid = None
 	depth_floor_path_str = None
+	depth_floor_min_m = None
 	if args.depth_floor_path is not None:
 		from download_depth_floor_grid import LatLonSurfaceGrid
 		depth_floor_path_str = str((BASE_DIR / args.depth_floor_path).resolve())
@@ -374,41 +529,75 @@ def main():
 			buffer_m=args.depth_floor_buffer_m,
 			interp_mode="bilinear",
 		).to(device)
-		# depth_floor_min_m = float(depth_floor_grid.surface_grid.min().item()) + float(args.depth_floor_buffer_m)
-
 		sg = depth_floor_grid.surface_grid
 		finite_sg = sg[torch.isfinite(sg)]
 		depth_floor_min_m = float(finite_sg.min().item()) + float(args.depth_floor_buffer_m)
-
 		print(
 			f"[INFO] Loaded optional depth floor: {depth_floor_path_str} "
 			f"(p={args.depth_floor_prob:.2f}, deepest={depth_floor_min_m/1e3:.1f} km)"
 		)
 
-
+	job_idx = 0
 	max_attempts = 100
 	built, cnt_attempt = 0, 0
-	while (built < args.n_domains) and (cnt_attempt < max_attempts):
-		dom_id = args.start_idx + built
-		tier = tiers_pool[dom_id % len(tiers_pool)]
+	while (job_idx < len(afrl_jobs)) if is_afrl_mode else ((built < args.n_domains) and (cnt_attempt < max_attempts)):
 		t0_dom = time.time()
+		day_meta = None
+		job = None
 
-		sample = sample_global_tiered_subdomain(
-			locs_all=locs_all,
-			stas_all=stas_all,
-			nets_all=nets_all,
-			tier=tier,
-			tree_ecef=tree_ecef,
-			corrupt_rate=args.corrupt_rate,
-		)
-		if sample is None:
-			cnt_attempt += 1
-			continue
-		# locs_sub, stas_sub, nets_sub, win_lat, win_lon, depth_range_dom, is_corrupt = sample
+		if is_afrl_mode:
+			job = afrl_jobs[job_idx]
+			job_idx += 1
+			yr, doy = int(job["year"]), int(job["doy"])
+			dom_id = yr * 1000 + doy
+			tier = "global"
+			out_path = OUT_DIR / str(yr) / f"afrl_domain_{yr}_{doy:03d}.pt"
+			out_path.parent.mkdir(parents=True, exist_ok=True)
+
+			if args.skip_existing and out_path.exists():
+				manifest_rows.append(_afrl_manifest_row(out_path, job))
+				built += 1
+				continue
+
+			loaded, skip_reason = load_afrl_day_subdomain(
+				job=job,
+				min_sta=args.afrl_min_sta,
+				max_depth_km=args.afrl_max_depth_km,
+				max_elev_m=args.afrl_max_elev_m,
+			)
+			if loaded is None:
+				print(f"[Skip AFRL {yr}-{doy:03d}] {skip_reason}")
+				skipped_rows.append({"year": yr, "doy": doy, "reason": skip_reason})
+				continue
+			sample, day_meta = loaded
+
+			# Deterministic per-day seed independent of array task count/sharding
+			if args.seed is not None:
+				day_seed = int(args.seed) + dom_id
+				np.random.seed(day_seed)
+				torch.manual_seed(day_seed)
+				if torch.cuda.is_available():
+					torch.cuda.manual_seed_all(day_seed)
+		else:
+			dom_id = args.start_idx + built
+			tier = tiers_pool[dom_id % len(tiers_pool)]
+			out_path = OUT_DIR / f"domain_{dom_id:05d}.pt"
+			sample = sample_global_tiered_subdomain(
+				locs_all=locs_all,
+				stas_all=stas_all,
+				nets_all=nets_all,
+				tier=tier,
+				tree_ecef=tree_ecef,
+				corrupt_rate=args.corrupt_rate,
+			)
+			if sample is None:
+				cnt_attempt += 1
+				continue
+
 		locs_sub, stas_sub, nets_sub, win_lat, win_lon, win_lat_ext, win_lon_ext, depth_range_dom, is_corrupt = sample
 
 		use_global = (tier == "global")
-		use_spherical = bool(use_spherical_cfg)   # do NOT force `or use_global`
+		use_spherical = bool(use_spherical_cfg)  # do NOT force `or use_global`
 		assert(use_spherical == False)
 
 		earth_a = 6371e3 if use_spherical else WGS84_A
@@ -419,6 +608,13 @@ def main():
 			and use_global
 			and (np.random.rand() < args.depth_floor_prob)
 		)
+
+		# use_depth_floor = bool(
+		# 	(depth_floor_grid is not None)
+		# 	and use_global
+		# 	and (is_afrl_mode or (np.random.rand() < args.depth_floor_prob))
+		# )
+
 		active_depth_floor = depth_floor_grid if use_depth_floor else None
 		if use_depth_floor:
 			# Ensure scalar depth box never clips deep subduction zones before the floor grid does
@@ -437,30 +633,31 @@ def main():
 			ftrns1 = lambda x: (rbest @ (lla2ecef(x, e=earth_e, a=earth_a) - mn).T).T
 			ftrns2 = lambda x: ecef2lla((rbest.T @ x.T).T + mn, e=earth_e, a=earth_a)
 
-
 		locs_cart = ftrns1(locs_sub)
 		locs_km = locs_cart / 1000.0
-		# tree_s = cKDTree(locs_km)
 
-		# Select a random velocity cache from this tier (or nearest larger bounding tier)
-		candidate_caches = []
-		for t in TIER_ORDER[TIER_ORDER.index(tier):]:
-			if t in vel_bank:
-				candidate_caches = vel_bank[t]
-				break
-		if not candidate_caches:
-			raise FileNotFoundError(f"No velocity caches found in {vel_dir} for tier >= {tier}")
+		if is_afrl_mode:
+			vel_cache_path = afrl_vel_cache_path
+			base_trv_model, trv, trv_pairwise, _, device = cached_trv_bundle
+		else:
+			candidate_caches = []
+			for t in TIER_ORDER[TIER_ORDER.index(tier):]:
+				if t in vel_bank:
+					candidate_caches = vel_bank[t]
+					break
+			if not candidate_caches:
+				raise FileNotFoundError(f"No velocity caches found in {vel_dir} for tier >= {tier}")
 
-		vel_cache_path = str(np.random.choice(candidate_caches))
-		base_trv_model, trv, trv_pairwise, _, device = build_associator_trv_models(
-			model_type="taup",
-			primary_cache_path=vel_cache_path,
-			auto_build_cache=False,
-			taup_model_name=None,
-			phases=("P", "S"),
-			max_deg=None,
-			max_depth_km=None,
-		)
+			vel_cache_path = str(np.random.choice(candidate_caches))
+			base_trv_model, trv, trv_pairwise, _, device = build_associator_trv_models(
+				model_type="taup",
+				primary_cache_path=vel_cache_path,
+				auto_build_cache=False,
+				taup_model_name=None,
+				phases=("P", "S"),
+				max_deg=None,
+				max_depth_km=None,
+			)
 		trv_eval_fn = trv_pairwise if use_nn_trv else trv
 
 		cache_deepest_m = -float(base_trv_model.depth_grid[-1].item()) * 1000.0
@@ -472,8 +669,6 @@ def main():
 
 		# Separate knob: target kept (src, sta) product pairs per source node
 		k_src_sta_cfg = int(config.get("k_src_sta_target", 10))
-		# k_src_sta_dom = min(k_src_sta_cfg, len(locs_sub))
-
 		k_cap = 25 if tier == "global" else 40
 		k_src_sta_dom = int(np.clip(
 			round(1.5 * np.sqrt(len(locs_sub))),
@@ -507,7 +702,6 @@ def main():
 			depth_floor_fn=active_depth_floor,
 			device=device,
 		)
-		# probes_lla, jac_res = smooth_probe_resolution_field(probes_lla, jac_res, win_lat, win_lon, depth_range_dom)
 
 		probes_lla, jac_res = smooth_probe_resolution_field(
 			probes_lla,
@@ -520,7 +714,6 @@ def main():
 			depth_floor_fn=active_depth_floor,
 		)
 
-
 		hierarchy_partition = partition_and_prune_resolution_levels(
 			probes_lla,
 			jac_res,
@@ -531,18 +724,13 @@ def main():
 			single_level_quantile=args.res_quantile,
 			use_global=use_global,
 			use_spherical=use_spherical,
-			depth_floor_fn=active_depth_floor
+			depth_floor_fn=active_depth_floor,
 		)
-
-		# (Optional partial-A guard: keep max_total_nodes_per_parity reasonable for huge n_sta)
-		# Move budget knobs up so both pre-grid capping and post-grid targets share them
 
 		n_trgt_min = int(config.get("n_trgt_nodes_min", int(2.0e5)))
 		n_trgt_max = int(config.get("n_trgt_nodes_max", int(3.5e6)))
 		slack_factor = float(config.get("trgt_nodes_slack", 1.25))
-		# est_cycles_init = EST_CYCLES_BY_TIER.get(tier, max(4, n_cycles_cfg))
 		est_cycles_init = EST_CYCLES_BY_TIER[tier]
-
 
 		max_per_parity_dom = compute_coupled_node_budget(
 			n_sta=len(locs_sub),
@@ -569,8 +757,11 @@ def main():
 			device=device,
 		)
 		if len(levels_out) == 0:
-			print(f"[WARN] Domain {dom_id:05d} ({tier}): empty levels_out, resampling.")
-			cnt_attempt += 1
+			print(f"[WARN] Domain {dom_id:05d} ({tier}): empty levels_out, skipping.")
+			if is_afrl_mode:
+				skipped_rows.append({"year": yr, "doy": doy, "reason": "empty_levels_out"})
+			else:
+				cnt_attempt += 1
 			continue
 
 		multires_graph = build_multires_staggered_graphs(
@@ -578,14 +769,13 @@ def main():
 			k_intra_same=k_spc_edges,
 			k_intra_cross_parity=max(1, k_spc_edges // 2),
 			use_spherical=use_spherical,
-			rbest=rbest
+			rbest=rbest,
 		)
 
-		# Right after build_multires_staggered_graphs(...)
-		apply_qc = True
-		# if args.qc_grids:
+		# Keep logs concise across 8,484 AFRL days (still print QC on first day per task)
+		apply_qc = (not is_afrl_mode) or (built == 0)
 		if apply_qc:
-			lvl_c = levels_out[-1]  # full-domain coarsest level
+			lvl_c = levels_out[-1]
 			health_c = compute_final_grid_health_3d(
 				x_grid=lvl_c["X_even"],
 				depth_boost=float(lvl_c["depth_boost"]),
@@ -609,6 +799,7 @@ def main():
 		time_lapse_by_level = []
 		n_trgt_by_level = [0] * len(multires_graph["levels"])
 		skip_domain = False
+		skip_reason = None
 
 		for lvl_idx, lvl_dict in enumerate(multires_graph["levels"]):
 			trv_even = eval_trv_allpairs(lvl_dict["X_even"], locs_sub, trv, device=device)
@@ -624,9 +815,9 @@ def main():
 					sidelobe_scale=args.sidelobe_scale,
 				)
 			except ValueError as e:
-				print(f"[WARN] Domain {dom_id:05d} ({tier}) lvl {lvl_idx}: {e}; resampling.")
+				print(f"[WARN] Domain {dom_id:05d} ({tier}) lvl {lvl_idx}: {e}; skipping.")
 				skip_domain = True
-				cnt_attempt += 1
+				skip_reason = f"time_lapse_lvl{lvl_idx}: {e}"
 				break
 
 			if (
@@ -646,8 +837,11 @@ def main():
 			time_lapse_by_level.append(tl_info)
 
 		if skip_domain:
+			if is_afrl_mode:
+				skipped_rows.append({"year": yr, "doy": doy, "reason": skip_reason})
+			else:
+				cnt_attempt += 1
 			continue
-
 
 		G_sta, A_sta_sta, sta_weights, _ = build_static_graph(
 			locs_km,
@@ -669,8 +863,6 @@ def main():
 			n_cycles_lvl = int(tl_info["n_cycles"])
 			dt_cycle_lvl = float(tl_info["dt_cycle"])
 			dt_odd_offset = float(lvl_dict["temporal_step"]["dt_odd_offset"])
-			# if abs(dt_cycle_lvl - float(lvl_dict["temporal_step"]["dt"])) > 1e-6:
-			#     dt_odd_offset = 0.5 * dt_cycle_lvl
 
 			X_e = np.asarray(lvl_dict["X_even"], dtype=np.float64)
 			X_o = np.asarray(lvl_dict["X_odd"], dtype=np.float64)
@@ -700,9 +892,10 @@ def main():
 			n_src_lvl = n_3d * n_cycles_lvl
 			n_valid_pairs = int(valid_pair_mask_3d.sum()) * n_cycles_lvl
 			if n_valid_pairs == 0:
-				print(f"[WARN] Domain {dom_id:05d} ({tier}) lvl {lvl_idx}: zero valid pairs; resampling.")
+				print(f"[WARN] Domain {dom_id:05d} ({tier}) lvl {lvl_idx}: zero valid pairs; skipping.")
 				del extractor
 				skip_domain = True
+				skip_reason = f"zero_valid_pairs_lvl{lvl_idx}"
 				break
 
 			raw_pairs = n_src_lvl * k_src_sta_dom
@@ -713,7 +906,6 @@ def main():
 			))
 			n_trgt_by_level[lvl_idx] = n_trgt_lvl
 
-			# Tile 3D staggered nodes across n_cycles_lvl to form the 4D source graph
 			active_node_3d = np.tile(np.arange(n_3d, dtype=np.int64), n_cycles_lvl)
 			cyc_idx = np.repeat(np.arange(n_cycles_lvl, dtype=np.int64), n_3d)
 			parity_3d = np.concatenate([np.zeros(n_even, dtype=np.int8), np.ones(n_odd, dtype=np.int8)])
@@ -736,15 +928,8 @@ def main():
 				weighted=bool(args.weight_src_graph),
 			)
 
-			# Undirected nx.Graph avoids 0.5*(adj+adj.T) halving any one-way edge in SpectralProductSampler
 			G_src = nx.Graph()
 			G_src.add_nodes_from(range(n_src_lvl))
-			# if edges_A.shape[1] > 0:
-			#     upper = edges_A[0] < edges_A[1]
-			#     G_src.add_edges_from(
-			#         (int(u), int(v), {"weight": float(w)})
-			#         for u, v, w in zip(edges_A[0, upper], edges_A[1, upper], weights_A[upper])
-			#     )
 
 			sampler = SpectralProductSampler(
 				G_src,
@@ -757,7 +942,6 @@ def main():
 				edges_A=edges_A,
 				weights_A=weights_A,
 			)
-
 
 			topo = sampler.build_static_topology(
 				target_node_count=int(n_trgt_lvl),
@@ -773,12 +957,11 @@ def main():
 
 			assert(list(G_sta.nodes()) == list(range(len(locs_sub))))
 			if int(topo["active_sta"].numel()) < len(locs_sub):
-				print(
-					f"[WARN] Domain {dom_id:05d} lvl {lvl_idx}: static active_sta pruned "
-					f"{len(locs_sub) - int(topo['active_sta'].numel())} stations; resampling."
-				)
+				n_pruned = len(locs_sub) - int(topo["active_sta"].numel())
+				print(f"[WARN] Domain {dom_id:05d} lvl {lvl_idx}: static active_sta pruned {n_pruned} stations; skipping.")
 				del extractor, sampler, G_src
 				skip_domain = True
+				skip_reason = f"active_sta_pruned_{n_pruned}_lvl{lvl_idx}"
 				break
 
 			static_topo_by_level[lvl_idx] = {
@@ -787,60 +970,72 @@ def main():
 			}
 			del extractor, sampler, G_src
 
-
 		if skip_domain:
-			cnt_attempt += 1
+			if is_afrl_mode:
+				skipped_rows.append({"year": yr, "doy": doy, "reason": skip_reason})
+			else:
+				cnt_attempt += 1
 			continue
 
-
-		out_path = OUT_DIR / f"domain_{dom_id:05d}.pt"
-		torch.save(
-			{
-				"name_of_project": name_of_project,
-				"domain_id": dom_id,
-				"tier": tier,
-				"is_corrupt": is_corrupt,
-				"single_level": bool(args.single_level),
-				"use_global": use_global,
-				"use_spherical": use_spherical,
-				"max_deg_primary": float(args.max_deg_primary),
-				"max_src_sta_dist_km": max_src_sta_dist_km,
-				"primary_cache_path": vel_cache_path,
-				"lat_range": win_lat,
-				"lon_range": win_lon,
-				"lat_range_extend": win_lat_ext,
-				"lon_range_extend": win_lon_ext,
-				"depth_range": depth_range_dom,
-				# "deg_pad": deg_pad_base,
-				"locs": locs_sub,
-				"locs_cart": locs_cart,
-				"stas": stas_sub,
-				"nets": nets_sub,
-				"mn": mn,
-				"rbest": rbest,
-				# "levels_out": levels_out,
-				"multires_graph": multires_graph,
-				"trv_by_level": trv_by_level,
-				"time_lapse_by_level": time_lapse_by_level,
-				"n_trgt_nodes_by_level": n_trgt_by_level,
-				"A_sta_sta": A_sta_sta,
-				"static_topo_by_level": static_topo_by_level,
-				"use_depth_floor": use_depth_floor,
-				"depth_floor_path": depth_floor_path_str if use_depth_floor else None,
-				"depth_floor_buffer_m": float(args.depth_floor_buffer_m) if use_depth_floor else 0.0,
-				"domain_radius_m": domain_radius_m,
-				"config_params": {
-					"k_sta_edges": k_sta_edges_dom,
-					"k_spc_edges": k_spc_edges,
-					"n_trgt_nodes": n_trgt_by_level[0],
-					"k_src_sta_target": k_src_sta_dom,
-					"max_total_nodes_per_parity": max_per_parity_dom,
-					"k_top": int(config.get("k_top", 2)),
-					"weight_src_graph": bool(args.weight_src_graph)
-				},
+		payload = {
+			"name_of_project": name_of_project,
+			"domain_id": dom_id,
+			"tier": tier,
+			"is_corrupt": is_corrupt,
+			"single_level": bool(args.single_level),
+			"use_global": use_global,
+			"use_spherical": use_spherical,
+			"max_deg_primary": float(args.max_deg_primary),
+			"max_src_sta_dist_km": max_src_sta_dist_km,
+			"primary_cache_path": vel_cache_path,
+			"lat_range": win_lat,
+			"lon_range": win_lon,
+			"lat_range_extend": win_lat_ext,
+			"lon_range_extend": win_lon_ext,
+			"depth_range": depth_range_dom,
+			"locs": locs_sub,
+			"locs_cart": locs_cart,
+			"stas": stas_sub,
+			"nets": nets_sub,
+			"mn": mn,
+			"rbest": rbest,
+			"multires_graph": multires_graph,
+			"trv_by_level": trv_by_level,
+			"time_lapse_by_level": time_lapse_by_level,
+			"n_trgt_nodes_by_level": n_trgt_by_level,
+			"A_sta_sta": A_sta_sta,
+			"static_topo_by_level": static_topo_by_level,
+			"use_depth_floor": use_depth_floor,
+			"depth_floor_path": depth_floor_path_str if use_depth_floor else None,
+			"depth_floor_buffer_m": float(args.depth_floor_buffer_m) if use_depth_floor else 0.0,
+			"domain_radius_m": domain_radius_m,
+			"config_params": {
+				"k_sta_edges": k_sta_edges_dom,
+				"k_spc_edges": k_spc_edges,
+				"n_trgt_nodes": n_trgt_by_level[0],
+				"k_src_sta_target": k_src_sta_dom,
+				"max_total_nodes_per_parity": max_per_parity_dom,
+				"k_top": int(config.get("k_top", 2)),
+				"weight_src_graph": bool(args.weight_src_graph),
 			},
-			out_path,
-		)
+		}
+
+		if is_afrl_mode:
+			payload.update({
+				"source_type": "afrl",
+				"day_path": day_meta["day_path"],
+				"year": day_meta["year"],
+				"month": day_meta["month"],
+				"doy": day_meta["doy"],
+				"day_t0": day_meta["day_t0"],
+				"global_sta_idx": day_meta["global_sta_idx"],
+			})
+			tmp_path = str(out_path) + ".tmp"
+			torch.save(payload, tmp_path)
+			os.replace(tmp_path, out_path)
+			manifest_rows.append(_afrl_manifest_row(out_path, job))
+		else:
+			torch.save(payload, out_path)
 
 		lvl0 = multires_graph["levels"][0]
 		tl0 = time_lapse_by_level[0]
@@ -853,11 +1048,10 @@ def main():
 
 		full_cart_pairs = n_src0 * len(locs_sub)
 		pct_retained = 100.0 * (n_trgt_by_level[0] / max(full_cart_pairs, 1))
-		# floor={'ON' if use_depth_floor else 'OFF'}
-
 		floor_str = "ON" if use_depth_floor else "OFF"
+		tag = f"AFRL {yr}-{doy:03d}" if is_afrl_mode else f"Domain {dom_id:05d} | {tier:14s}"
 		print(
-			f"[Domain {dom_id:05d} | {tier:14s}] n_sta={len(locs_sub):4d} | z=[{depth_range_dom[0]/1e3:.0f},{depth_range_dom[1]/1e3:.0f}]km | "
+			f"[{tag}] n_sta={len(locs_sub):4d} | z=[{depth_range_dom[0]/1e3:.0f},{depth_range_dom[1]/1e3:.0f}]km | "
 			f"floor={floor_str} | corrupt={str(is_corrupt):5s} | vel={os.path.basename(vel_cache_path)}\n"
 			f"    sigmas: xy={eff0['sigma_xy']/1e3:.2f}km z={eff0['sigma_z']/1e3:.2f}km t={eff0['sigma_t']:.2f}s | "
 			f"dt={tl0['dt_cycle']:.2f}s win={tl0['win_dur']:.1f}s ({tl0['n_cycles']} cyc, lobe={tl0['avg_sidelobe_s']:.1f}s)\n"
@@ -867,45 +1061,23 @@ def main():
 		)
 		built += 1
 
-	if built < args.n_domains:
-		print(f"Did not build all domain")
-
+	if is_afrl_mode:
+		manifest_dir = OUT_DIR / "manifests"
+		manifest_dir.mkdir(parents=True, exist_ok=True)
+		shard_path = manifest_dir / f"manifest_task_{args.task_idx:04d}.pt"
+		tmp_path = str(shard_path) + ".tmp"
+		torch.save(
+			{"task_idx": args.task_idx, "days": manifest_rows, "skipped": skipped_rows},
+			tmp_path,
+		)
+		os.replace(tmp_path, shard_path)
+		print(
+			f"[AFRL Task {args.task_idx} Complete] built={len(manifest_rows)}, "
+			f"skipped={len(skipped_rows)} -> {shard_path}"
+		)
+	elif built < args.n_domains:
+		print("Did not build all domain")
 
 
 if __name__ == "__main__":
 	main()
-
-
-
-
-
-# # Build station k-NN graph once per domain (directed, matching A_sta_sta & extractor)
-# n_sta = len(locs_km)
-# if n_sta > 1 and k_sta_edges_dom > 0:
-#     k_q = min(k_sta_edges_dom + 1, n_sta)
-#     _, nn_idx = tree_s.query(locs_km, k=k_q)
-#     if nn_idx.ndim == 1:
-#         nn_idx = nn_idx[:, None]
-
-#     row_ids = np.arange(n_sta, dtype=np.int64)[:, None]
-#     is_self = (nn_idx == row_ids)
-#     keep = ~is_self
-#     # If >= k_q stations overlap so self fell past k_q, drop the last column to keep degree capped
-#     keep[~is_self.any(axis=1), -1] = False
-
-
-#     src_e = np.broadcast_to(row_ids, nn_idx.shape)[keep]
-#     dst_e = nn_idx[keep].astype(np.int64)
-#     u_all = np.concatenate([src_e, dst_e])
-#     v_all = np.concatenate([dst_e, src_e])
-#     keys = u_all * n_sta + v_all
-#     _, uniq_idx = np.unique(keys, return_index=True)
-#     A_sta_sta = np.vstack([u_all[uniq_idx], v_all[uniq_idx]]).astype(np.int64)
-
-# else:
-#     A_sta_sta = np.empty((2, 0), dtype=np.int64)
-
-# G_sta = nx.DiGraph()
-# G_sta.add_nodes_from(range(len(locs_sub)))
-# if A_sta_sta.shape[1] > 0:
-#     G_sta.add_edges_from(zip(A_sta_sta[0].tolist(), A_sta_sta[1].tolist()))
